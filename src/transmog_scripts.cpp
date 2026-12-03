@@ -19,13 +19,18 @@ Blizzard might have changed the quality requirements.
 Cant transmogrify rediculus items // Foereaper: would be fun to stab people with a fish
 -- Cant think of any good way to handle this easily, could rip flagged items from cata DB
 */
-#include "Transmogrification.h"
 #include "Chat.h"
-#include "ScriptedCreature.h"
-#include "ItemTemplate.h"
 #include "DatabaseEnv.h"
-#include "WorldPacket.h"
+#include "ItemTemplate.h"
+#include "ObjectMgr.h"
 #include "Opcodes.h"
+#include "ScriptedCreature.h"
+#include "StringConvert.h"
+#include "StringFormat.h"
+#include "Transmogrification.h"
+#include "Util.h"
+#include "WorldPacket.h"
+#include <utf8.h>
 
 #define sT sTransmogrification
 
@@ -50,7 +55,68 @@ uint32 GetTransmogPrice (ItemTemplate const* targetItem)
     return price;
 }
 
-bool ValidForTransmog (Player* player, Item* target, Item* source, bool hasSearch, std::string searchTerm)
+// Gossip action of the slot menu's Search option, whose sender is the slot; no item entry reaches it
+constexpr uint32 TRANSMOG_SEARCH_ACTION = UINT_MAX - 1;
+
+struct TransmogSearch
+{
+    std::wstring NamePart; // lower-cased
+    uint32 ItemId = 0;     // non-zero when the whole text is a number
+};
+
+// Keeps at most maxChars characters and clears text that is not valid UTF-8. Core utf8truncate is not used:
+// it overflows its buffer on characters above U+FFFF.
+static void TruncateTransmogSearch(std::string& text, std::size_t maxChars)
+{
+    if (!utf8::is_valid(text.begin(), text.end()))
+    {
+        text.clear();
+        return;
+    }
+
+    auto cut = text.begin();
+    for (std::size_t i = 0; i < maxChars && cut != text.end(); ++i)
+        utf8::next(cut, text.end());
+
+    text.erase(cut, text.end());
+}
+
+static bool ParseTransmogSearch(std::string const& text, TransmogSearch& search)
+{
+    if (!Utf8toWStr(text, search.NamePart))
+        return false;
+
+    wstrToLower(search.NamePart);
+    if (search.NamePart.empty())
+        return false;
+
+    if (Optional<uint32> id = Acore::StringTo<uint32>(text))
+        search.ItemId = *id;
+
+    return true;
+}
+
+// Matches the template names only (English and the session locale), never the random-suffix text
+static bool MatchesTransmogSearch(ItemTemplate const* proto, TransmogSearch const& search, LocaleConstant locale)
+{
+    if (search.ItemId && proto->ItemId == search.ItemId)
+        return true;
+
+    if (Utf8FitTo(proto->Name1, search.NamePart))
+        return true;
+
+    if (locale == LOCALE_enUS)
+        return false;
+
+    ItemLocale const* il = sObjectMgr->GetItemLocale(proto->ItemId);
+    if (!il)
+        return false;
+
+    std::string_view name = ObjectMgr::GetLocaleString(il->Name, locale);
+    return !name.empty() && Utf8FitTo(name, search.NamePart);
+}
+
+bool ValidForTransmog(Player* player, Item* target, Item* source, TransmogSearch const* search)
 {
     if (!target || !source || !player) return false;
     ItemTemplate const* targetTemplate = target->GetTemplate();
@@ -60,7 +126,7 @@ bool ValidForTransmog (Player* player, Item* target, Item* source, bool hasSearc
         return false;
     if (sT->GetFakeEntry(target->GetGUID()) == source->GetEntry())
         return false;
-    if (hasSearch && sourceTemplate->Name1.find(searchTerm) == std::string::npos)
+    if (search && !MatchesTransmogSearch(sourceTemplate, *search, player->GetSession()->GetSessionDbLocaleIndex()))
         return false;
     return true;
 }
@@ -74,7 +140,7 @@ bool CmpTmog (Item* i1, Item* i2)
     return std::tie(q1, i1t->Name1) < std::tie(q2, i2t->Name1);
 }
 
-std::vector<Item*> GetValidTransmogs (Player* player, Item* target, bool hasSearch, std::string searchTerm)
+std::vector<Item*> GetValidTransmogs(Player* player, Item* target, TransmogSearch const* search)
 {
     std::vector<Item*> allowedItems;
     if (!target) return allowedItems;
@@ -90,7 +156,7 @@ std::vector<Item*> GetValidTransmogs (Player* player, Item* target, bool hasSear
             if (!sObjectMgr->GetItemTemplate(itemId))
                 continue;
             Item* srcItem = Item::CreateItem(itemId, 1, 0);
-            if (ValidForTransmog(player, target, srcItem, hasSearch, searchTerm))
+            if (ValidForTransmog(player, target, srcItem, search))
                 allowedItems.push_back(srcItem);
         }
     }
@@ -99,7 +165,7 @@ std::vector<Item*> GetValidTransmogs (Player* player, Item* target, bool hasSear
         for (uint8 i = INVENTORY_SLOT_ITEM_START; i < INVENTORY_SLOT_ITEM_END; ++i)
         {
             Item* srcItem = player->GetItemByPos(INVENTORY_SLOT_BAG_0, i);
-            if (ValidForTransmog(player, target, srcItem, hasSearch, searchTerm))
+            if (ValidForTransmog(player, target, srcItem, search))
                 allowedItems.push_back(srcItem);
         }
         for (uint8 i = INVENTORY_SLOT_BAG_START; i < INVENTORY_SLOT_BAG_END; ++i)
@@ -110,7 +176,7 @@ std::vector<Item*> GetValidTransmogs (Player* player, Item* target, bool hasSear
             for (uint32 j = 0; j < bag->GetBagSize(); ++j)
             {
                 Item* srcItem = player->GetItemByPos(i, j);
-                if (ValidForTransmog(player, target, srcItem, hasSearch, searchTerm))
+                if (ValidForTransmog(player, target, srcItem, search))
                     allowedItems.push_back(srcItem);
             }
         }
@@ -398,6 +464,13 @@ public:
                     OnGossipHello(player, creature);
                     return true;
                 }
+                // The core skips OnGossipSelectCode for an empty code: an empty search clears the filter
+                if (action == TRANSMOG_SEARCH_ACTION)
+                {
+                    sT->searchStringByPlayer.erase(player->GetGUID().GetCounter());
+                    OnGossipSelect(player, creature, EQUIPMENT_SLOT_END, sender);
+                    return true;
+                }
                 PerformTransmogrification(player, action, sender);
                 CloseGossipMenuFor(player); // Wait for SetMoney to get fixed, issue #10053
             } break;
@@ -409,19 +482,23 @@ public:
     bool OnGossipSelectCode(Player* player, Creature* creature, uint32 sender, uint32 action, const char* code) override
     {
         player->PlayerTalkClass->ClearMenus();
-        if (sender)
+        if (action == TRANSMOG_SEARCH_ACTION)
         {
-            // "sender" is an equipment slot for a search - execute the search
-            std::string searchString(code);
-            if (searchString.length() > MAX_SEARCH_STRING_LENGTH)
-                searchString = searchString.substr(0, MAX_SEARCH_STRING_LENGTH);
+            // "sender" is the equipment slot of the search
+            std::string searchString = Acore::String::Trim(std::string(code));
+            TruncateTransmogSearch(searchString, MAX_SEARCH_STRING_LENGTH);
+            searchString = Acore::String::Trim(searchString);
             sT->searchStringByPlayer.erase(player->GetGUID().GetCounter());
-            sT->searchStringByPlayer.insert({player->GetGUID().GetCounter(), searchString});
-            OnGossipSelect(player, creature, EQUIPMENT_SLOT_END, sender - 1);
+            // Empty input clears the filter
+            if (!searchString.empty())
+                sT->searchStringByPlayer.insert({player->GetGUID().GetCounter(), searchString});
+
+            OnGossipSelect(player, creature, EQUIPMENT_SLOT_END, sender);
             return true;
         }
-        if (action)
+        if (sender || action)
             return true; // should never happen
+
         if (!sT->GetEnableSets())
         {
             OnGossipHello(player, creature);
@@ -493,7 +570,6 @@ public:
     {
         WorldSession* session = player->GetSession();
         Item* oldItem = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        bool hasSearchString;
 
         uint16 pageNumber = 0;
         uint32 startValue = 0;
@@ -503,7 +579,7 @@ public:
         {
             pageNumber = gossipPageNumber - EQUIPMENT_SLOT_END - 10;
             startValue = (pageNumber * (MAX_OPTIONS - 2));
-            endValue = (pageNumber + 1) * (MAX_OPTIONS - 2) - 1;
+            endValue = (pageNumber + 1) * (MAX_OPTIONS - 2) - 2;
         }
 
         if (oldItem)
@@ -515,30 +591,28 @@ public:
                 ss << std::endl << std::endl << sT->GetTokenAmount() << " x " << sT->GetItemLink(sT->GetTokenEntry(), session);
             std::string lineEnd = ss.str();
 
-            std::unordered_map<uint32, std::string>::iterator searchStringIterator = sT->searchStringByPlayer.find(player->GetGUID().GetCounter());
-            hasSearchString = !(searchStringIterator == sT->searchStringByPlayer.end());
-            std::string searchDisplayValue(hasSearchString ? searchStringIterator->second : Tstr(session, LANG_TRANSMOG_SEARCH));
-            std::vector<Item*> allowedItems = GetValidTransmogs(player, oldItem, hasSearchString, searchDisplayValue);
+            auto const searchStringIterator = sT->searchStringByPlayer.find(player->GetGUID().GetCounter());
+            TransmogSearch search;
+            bool const hasSearch = searchStringIterator != sT->searchStringByPlayer.end() &&
+                                   ParseTransmogSearch(searchStringIterator->second, search);
+            std::vector<Item*> allowedItems = GetValidTransmogs(player, oldItem, hasSearch ? &search : nullptr);
 
-            if (allowedItems.size() > 0)
+            // Kept without results while searching, so the player can search again
+            if (pageNumber == 0 && (hasSearch || !allowedItems.empty()))
             {
-                lastPage = false;
-                // Offset values to add Search gossip item
-                if (pageNumber == 0)
-                {
-                    if (hasSearchString)
-                    {
-                        AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, sT->GetItemIcon(30620, 30, 30, -18, 0) + Tstr(session, LANG_TRANSMOG_SEARCHING_FOR) + searchDisplayValue, slot + 1, 0, Tstr(session, LANG_TRANSMOG_SEARCH_FOR_ITEM), 0, true);
-                    }
-                    else
-                    {
-                        AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, sT->GetItemIcon(30620, 30, 30, -18, 0) + Tstr(session, LANG_TRANSMOG_SEARCH), slot + 1, 0, Tstr(session, LANG_TRANSMOG_SEARCH_FOR_ITEM), 0, true);
-                    }
-                }
-                else
-                {
+                std::string const searchLabel = hasSearch
+                    ? Tstr(session, LANG_TRANSMOG_SEARCHING_FOR) + searchStringIterator->second
+                    : Tstr(session, LANG_TRANSMOG_SEARCH);
+                AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, sT->GetItemIcon(30620, 30, 30, -18, 0) + searchLabel,
+                    slot, TRANSMOG_SEARCH_ACTION, Tstr(session, LANG_TRANSMOG_SEARCH_FOR_ITEM), 0, true);
+            }
+
+            if (!allowedItems.empty())
+            {
+                // Page 1 gives one item slot to the Search option, so later pages start one item earlier
+                if (pageNumber != 0)
                     startValue--;
-                }
+
                 if (sT->GetAllowHiddenTransmog())
                 {
                     // Offset the start and end values to make space for invisible item entry
@@ -553,16 +627,13 @@ public:
                         AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, "|TInterface/ICONS/inv_misc_enggizmos_27:30:30:-18:0|t" + Tstr(session, LANG_TRANSMOG_HIDESLOT), slot, UINT_MAX, Tstr(session, LANG_TRANSMOG_CONFIRM_HIDE_ITEM) + lineEnd, 0, false);
                     }
                 }
-                for (uint32 i = startValue; i <= endValue; i++)
+                for (uint32 i = startValue; i <= endValue && i < allowedItems.size(); ++i)
                 {
-                    if (allowedItems.empty() || i > allowedItems.size() - 1)
-                    {
-                        lastPage = true;
-                        break;
-                    }
                     Item* newItem = allowedItems.at(i);
                     AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, sT->GetItemIcon(newItem->GetEntry(), 30, 30, -18, 0) + sT->GetItemLink(newItem, session), slot, newItem->GetEntry(), Tstr(session, LANG_TRANSMOG_CONFIRM_USEITEM) + sT->GetItemIcon(newItem->GetEntry(), 40, 40, -15, -10) + sT->GetItemLink(newItem, session) + lineEnd, price, false);
                 }
+
+                lastPage = allowedItems.size() <= endValue + 1;
             }
             if (gossipPageNumber == EQUIPMENT_SLOT_END + 11)
             {
@@ -654,7 +725,7 @@ public:
         }
         ItemTemplate const* targetTemplate = targetItem->GetTemplate();
 
-        std::vector<Item*> itemList = GetValidTransmogs(player, targetItem, false, "");
+        std::vector<Item*> itemList = GetValidTransmogs(player, targetItem, nullptr);
         std::vector<ItemTemplate const*> spoofedItems = GetSpoofedVendorItems(targetItem);
 
         uint32 itemCount = itemList.size();
