@@ -30,6 +30,7 @@ Cant transmogrify rediculus items // Foereaper: would be fun to stab people with
 #include "Transmogrification.h"
 #include "Util.h"
 #include "WorldPacket.h"
+#include <utf8.h>
 
 #define sT sTransmogrification
 
@@ -54,11 +55,31 @@ uint32 GetTransmogPrice (ItemTemplate const* targetItem)
     return price;
 }
 
+// Gossip action of the slot menu's Search option, whose sender is the slot; no item entry reaches it
+constexpr uint32 TRANSMOG_SEARCH_ACTION = UINT_MAX - 1;
+
 struct TransmogSearch
 {
     std::wstring NamePart; // lower-cased
     uint32 ItemId = 0;     // non-zero when the whole text is a number
 };
+
+// Keeps at most maxChars characters and clears text that is not valid UTF-8. Core utf8truncate is not used:
+// it overflows its buffer on characters above U+FFFF.
+static void TruncateTransmogSearch(std::string& text, std::size_t maxChars)
+{
+    if (!utf8::is_valid(text.begin(), text.end()))
+    {
+        text.clear();
+        return;
+    }
+
+    auto cut = text.begin();
+    for (std::size_t i = 0; i < maxChars && cut != text.end(); ++i)
+        utf8::next(cut, text.end());
+
+    text.erase(cut, text.end());
+}
 
 static bool ParseTransmogSearch(std::string const& text, TransmogSearch& search)
 {
@@ -443,6 +464,13 @@ public:
                     OnGossipHello(player, creature);
                     return true;
                 }
+                // The core skips OnGossipSelectCode for an empty code: an empty search clears the filter
+                if (action == TRANSMOG_SEARCH_ACTION)
+                {
+                    sT->searchStringByPlayer.erase(player->GetGUID().GetCounter());
+                    OnGossipSelect(player, creature, EQUIPMENT_SLOT_END, sender);
+                    return true;
+                }
                 PerformTransmogrification(player, action, sender);
                 CloseGossipMenuFor(player); // Wait for SetMoney to get fixed, issue #10053
             } break;
@@ -454,22 +482,21 @@ public:
     bool OnGossipSelectCode(Player* player, Creature* creature, uint32 sender, uint32 action, const char* code) override
     {
         player->PlayerTalkClass->ClearMenus();
-        if (sender)
+        if (action == TRANSMOG_SEARCH_ACTION)
         {
-            // "sender" is an equipment slot for a search - execute the search
+            // "sender" is the equipment slot of the search
             std::string searchString = Acore::String::Trim(std::string(code));
-            // Cuts characters, not bytes; clears input that is not valid UTF-8
-            utf8truncate(searchString, MAX_SEARCH_STRING_LENGTH);
+            TruncateTransmogSearch(searchString, MAX_SEARCH_STRING_LENGTH);
             searchString = Acore::String::Trim(searchString);
             sT->searchStringByPlayer.erase(player->GetGUID().GetCounter());
             // Empty input clears the filter
             if (!searchString.empty())
                 sT->searchStringByPlayer.insert({player->GetGUID().GetCounter(), searchString});
 
-            OnGossipSelect(player, creature, EQUIPMENT_SLOT_END, sender - 1);
+            OnGossipSelect(player, creature, EQUIPMENT_SLOT_END, sender);
             return true;
         }
-        if (action)
+        if (sender || action)
             return true; // should never happen
         if (!sT->GetEnableSets())
         {
@@ -576,7 +603,7 @@ public:
                     ? Tstr(session, LANG_TRANSMOG_SEARCHING_FOR) + searchStringIterator->second
                     : Tstr(session, LANG_TRANSMOG_SEARCH);
                 AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, sT->GetItemIcon(30620, 30, 30, -18, 0) + searchLabel,
-                    slot + 1, 0, Tstr(session, LANG_TRANSMOG_SEARCH_FOR_ITEM), 0, true);
+                    slot, TRANSMOG_SEARCH_ACTION, Tstr(session, LANG_TRANSMOG_SEARCH_FOR_ITEM), 0, true);
             }
 
             if (!allowedItems.empty())
