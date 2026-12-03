@@ -498,6 +498,7 @@ public:
         }
         if (sender || action)
             return true; // should never happen
+
         if (!sT->GetEnableSets())
         {
             OnGossipHello(player, creature);
