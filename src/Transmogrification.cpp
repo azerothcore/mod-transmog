@@ -1,5 +1,6 @@
 #include "DatabaseEnv.h"
 #include "ItemTemplate.h"
+#include "ObjectMgr.h"
 #include "SpellMgr.h"
 #include "Tokenize.h"
 #include "Transmogrification.h"
