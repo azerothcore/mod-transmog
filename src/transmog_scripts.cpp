@@ -20,9 +20,11 @@ Cant transmogrify rediculus items // Foereaper: would be fun to stab people with
 -- Cant think of any good way to handle this easily, could rip flagged items from cata DB
 */
 #include "Transmogrification.h"
+#include "Bag.h"
 #include "Chat.h"
 #include "ScriptedCreature.h"
 #include "ItemTemplate.h"
+#include "ObjectMgr.h"
 #include "DatabaseEnv.h"
 #include "WorldPacket.h"
 #include "Opcodes.h"
