@@ -19,6 +19,7 @@ Blizzard might have changed the quality requirements.
 Cant transmogrify rediculus items // Foereaper: would be fun to stab people with a fish
 -- Cant think of any good way to handle this easily, could rip flagged items from cata DB
 */
+#include "Bag.h"
 #include "Chat.h"
 #include "DatabaseEnv.h"
 #include "ItemTemplate.h"
@@ -189,7 +190,19 @@ std::vector<Item*> GetValidTransmogs(Player* player, Item* target, TransmogSearc
     return allowedItems;
 }
 
-void PerformTransmogrification (Player* player, uint32 itemEntry, uint32 cost)
+// Raid boss whisper shows center screen with a warning sound and also lands in chat.
+void SendSetDisclaimer(Player* player, Creature* transmogrifier)
+{
+    WorldSession* session = player->GetSession();
+    std::string const& text = Tstr(session, LANG_TRANSMOG_SET_DISCLAIMER);
+
+    if (transmogrifier)
+        transmogrifier->Whisper(text, LANG_UNIVERSAL, player, true);
+    else
+        ChatHandler(session).PSendSysMessage("{}", text);
+}
+
+void PerformTransmogrification (Player* player, uint32 itemEntry, uint32 cost, Creature* transmogrifier)
 {
     uint8 slot = sT->selectionCache[player->GetGUID()];
     WorldSession* session = player->GetSession();
@@ -209,7 +222,7 @@ void PerformTransmogrification (Player* player, uint32 itemEntry, uint32 cost)
             if (Item* destItem = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
             {
                 if (destItem->GetTemplate()->ItemSet)
-                    ChatHandler(session).PSendSysMessage("{}", Tstr(session, LANG_TRANSMOG_SET_DISCLAIMER));
+                    SendSetDisclaimer(player, transmogrifier);
             }
         }
     }
@@ -471,7 +484,7 @@ public:
                     OnGossipSelect(player, creature, EQUIPMENT_SLOT_END, sender);
                     return true;
                 }
-                PerformTransmogrification(player, action, sender);
+                PerformTransmogrification(player, action, sender, creature);
                 CloseGossipMenuFor(player); // Wait for SetMoney to get fixed, issue #10053
             } break;
         }
@@ -612,21 +625,26 @@ public:
                 // Page 1 gives one item slot to the Search option, so later pages start one item earlier
                 if (pageNumber != 0)
                     startValue--;
+            }
 
-                if (sT->GetAllowHiddenTransmog())
+            // Hiding needs no source item, so it is offered even when there are no appearances
+            if (sT->GetAllowHiddenTransmog())
+            {
+                // Offset the start and end values to make space for invisible item entry
+                endValue--;
+                if (pageNumber != 0)
+                    startValue--;
+                else
                 {
-                    // Offset the start and end values to make space for invisible item entry
-                    endValue--;
-                    if (pageNumber != 0)
-                    {
-                        startValue--;
-                    }
-                    else
-                    {
-                        // Add invisible item entry
-                        AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, "|TInterface/ICONS/inv_misc_enggizmos_27:30:30:-18:0|t" + Tstr(session, LANG_TRANSMOG_HIDESLOT), slot, UINT_MAX, Tstr(session, LANG_TRANSMOG_CONFIRM_HIDE_ITEM) + lineEnd, 0, false);
-                    }
+                    // Add invisible item entry
+                    AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG,
+                        "|TInterface/ICONS/inv_misc_enggizmos_27:30:30:-18:0|t" + Tstr(session, LANG_TRANSMOG_HIDESLOT),
+                        slot, UINT_MAX, Tstr(session, LANG_TRANSMOG_CONFIRM_HIDE_ITEM) + lineEnd, 0, false);
                 }
+            }
+
+            if (!allowedItems.empty())
+            {
                 for (uint32 i = startValue; i <= endValue && i < allowedItems.size(); ++i)
                 {
                     Item* newItem = allowedItems.at(i);
@@ -1070,7 +1088,7 @@ public:
 
         if (itemEntry == CUSTOM_HIDE_ITEM_VENDOR_ID || itemEntry == FALLBACK_HIDE_ITEM_VENDOR_ID)
         {
-            PerformTransmogrification(player, UINT_MAX, 0);
+            PerformTransmogrification(player, UINT_MAX, 0, vendor);
         }
         else if (itemEntry == CUSTOM_REMOVE_TMOG_VENDOR_ID || itemEntry == FALLBACK_REMOVE_TMOG_VENDOR_ID)
         {
@@ -1078,7 +1096,7 @@ public:
         }
         else
         {
-            PerformTransmogrification(player, itemEntry, 0);
+            PerformTransmogrification(player, itemEntry, 0, vendor);
         }
         npc_transmogrifier::ShowTransmogItemsInFakeVendor(player, vendor, slot); //Refresh menu
         itemEntry = 0; //Prevents the handler from proceeding to core vendor handling
